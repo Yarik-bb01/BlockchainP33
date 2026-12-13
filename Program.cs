@@ -4,22 +4,48 @@ using System.Text;
 using System.Net;
 using System.Net.Sockets;
 using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.IO;
 
 
-// Гаманець створює пару ключів ECDSA: закритий ключ для підпису,
-// відкритий — для перевірки підпису.
 class Wallet : IDisposable
 {
-    private readonly ECDsa privateKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+    private readonly ECDsa privateKey;
 
     public string PublicKey { get; }
     public string Address { get; }
 
+    // Створення нового гаманця
     public Wallet()
     {
-        byte[] publicKeyBytes = privateKey.ExportSubjectPublicKeyInfo();
-        PublicKey = Convert.ToBase64String(publicKeyBytes);
-        Address = Convert.ToHexString(SHA256.HashData(publicKeyBytes));
+        privateKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        PublicKey = Convert.ToBase64String(
+            privateKey.ExportSubjectPublicKeyInfo());
+
+        Address = Convert.ToHexString(
+            SHA256.HashData(privateKey.ExportSubjectPublicKeyInfo()));
+    }
+
+    // Відновлення гаманця із закритого ключа
+    public Wallet(string savedPrivateKey)
+    {
+        privateKey = ECDsa.Create();
+
+        byte[] keyBytes = Convert.FromBase64String(savedPrivateKey);
+        privateKey.ImportPkcs8PrivateKey(keyBytes, out _);
+
+        PublicKey = Convert.ToBase64String(
+            privateKey.ExportSubjectPublicKeyInfo());
+
+        Address = Convert.ToHexString(
+            SHA256.HashData(privateKey.ExportSubjectPublicKeyInfo()));
+    }
+
+    // Експорт закритого ключа для локального збереження
+    public string ExportPrivateKey()
+    {
+        return Convert.ToBase64String(
+            privateKey.ExportPkcs8PrivateKey());
     }
 
     public byte[] SignData(byte[] data) =>
@@ -28,79 +54,257 @@ class Wallet : IDisposable
     public void Dispose() => privateKey.Dispose();
 }
 
+
+class WalletSaveData
+{
+    public List<string> PrivateKeys { get; set; } = new();
+    public int ActiveWalletIndex { get; set; }
+}
+
+class WalletManager : IDisposable
+{
+    private readonly List<Wallet> _wallets = new();
+    private int _activeWalletIndex = 0;
+
+    public IReadOnlyList<Wallet> Wallets => _wallets;
+
+    public Wallet ActiveWallet
+    {
+        get
+        {
+            if (_wallets.Count == 0)
+                throw new InvalidOperationException("Немає гаманців.");
+
+            return _wallets[_activeWalletIndex];
+        }
+    }
+
+    public Wallet CreateWallet()
+    {
+        Wallet wallet = new Wallet();
+        _wallets.Add(wallet);
+
+        if (_wallets.Count == 1)
+            _activeWalletIndex = 0;
+
+        return wallet;
+    }
+
+    public bool SelectWallet(int index)
+    {
+        if (index < 0 || index >= _wallets.Count)
+            return false;
+
+        _activeWalletIndex = index;
+        return true;
+    }
+
+    public void PrintWallets()
+    {
+        for (int i = 0; i < _wallets.Count; i++)
+        {
+            string active = i == _activeWalletIndex ? " [ACTIVE]" : "";
+
+            Console.WriteLine(
+                $"{i}. {_wallets[i].Address}{active}");
+        }
+    }
+
+    public void SaveToFile(string filePath)
+    {
+        string? directory = Path.GetDirectoryName(filePath);
+
+        if (!string.IsNullOrEmpty(directory))
+            Directory.CreateDirectory(directory);
+
+        WalletSaveData data = new WalletSaveData
+        {
+            PrivateKeys = _wallets
+                .Select(w => w.ExportPrivateKey())
+                .ToList(),
+
+            ActiveWalletIndex = _activeWalletIndex
+        };
+
+        string json = JsonSerializer.Serialize(data,
+            new JsonSerializerOptions { WriteIndented = true });
+
+        string tempFile = filePath + ".tmp";
+
+        File.WriteAllText(tempFile, json);
+        File.Move(tempFile, filePath, true);
+    }
+
+    public bool LoadFromFile(string filePath)
+    {
+        if (!File.Exists(filePath))
+            return false;
+
+        List<Wallet> loadedWallets = new();
+
+        try
+        {
+            string json = File.ReadAllText(filePath);
+
+            WalletSaveData? data =
+                JsonSerializer.Deserialize<WalletSaveData>(json);
+
+            if (data == null || data.PrivateKeys == null ||
+                data.ActiveWalletIndex < 0 ||
+                (data.PrivateKeys.Count > 0 &&
+                 data.ActiveWalletIndex >= data.PrivateKeys.Count))
+                return false;
+
+            foreach (string key in data.PrivateKeys)
+            {
+                Wallet wallet = new Wallet(key);
+                loadedWallets.Add(wallet);
+            }
+
+            foreach (Wallet wallet in _wallets)
+                wallet.Dispose();
+
+            _wallets.Clear();
+            _wallets.AddRange(loadedWallets);
+
+            _activeWalletIndex = data.ActiveWalletIndex;
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            foreach (Wallet wallet in loadedWallets)
+                wallet.Dispose();
+
+            Console.WriteLine($"Помилка завантаження гаманців: {ex.Message}");
+            return false;
+        }
+    }
+
+    public void Dispose()
+    {
+        foreach (Wallet wallet in _wallets)
+            wallet.Dispose();
+
+        _wallets.Clear();
+    }
+}
+
+
 class Transaction
 {
-    public string TransactionId { get; set; }
-    public string FromUser { get; set; }
-    public string ToUser { get; set; }
+    public string TransactionId { get; set; } = "";
+    public string FromUser { get; set; } = "";
+    public string ToUser { get; set; } = "";
     public decimal Amount { get; set; }
     public decimal Fee { get; set; }
     public bool IsCoinbase { get; set; }
-    public string PublicKey { get; private set; } = "";
-    public string Signature { get; private set; } = "";
 
-    private byte[] GetDataToSign()
+    public string PublicKey { get; set; } = "";
+    public string Signature { get; set; } = "";
+
+    // Для відновлення транзакцій із JSON
+    public Transaction()
     {
-        string data = $"{TransactionId}|{FromUser}|{ToUser}|{Amount.ToString(System.Globalization.CultureInfo.InvariantCulture)}|{Fee.ToString(System.Globalization.CultureInfo.InvariantCulture)}|{IsCoinbase}";
-        return Encoding.UTF8.GetBytes(data);
     }
 
-    public void Sign(Wallet wallet)
-    {
-        PublicKey = wallet.PublicKey;
-        Signature = Convert.ToBase64String(wallet.SignData(GetDataToSign()));
-    }
-
-    public bool VerifySignature()
-    {
-        if (IsCoinbase) return true;
-        try
-        {
-            if (string.IsNullOrWhiteSpace(PublicKey) || string.IsNullOrWhiteSpace(Signature))
-                return false;
-
-            byte[] publicKeyBytes = Convert.FromBase64String(PublicKey);
-            byte[] signatureBytes = Convert.FromBase64String(Signature);
-
-            // Адрес відправника має відповідати відкритому ключу підписанта.
-            string signerAddress = Convert.ToHexString(SHA256.HashData(publicKeyBytes));
-            if (!string.Equals(FromUser, signerAddress, StringComparison.Ordinal))
-                return false;
-
-            using ECDsa verifier = ECDsa.Create();
-            verifier.ImportSubjectPublicKeyInfo(publicKeyBytes, out _);
-            return verifier.VerifyData(GetDataToSign(), signatureBytes, HashAlgorithmName.SHA256);
-        }
-        catch (CryptographicException) { return false; }
-        catch (FormatException) { return false; }
-    }
-
-    public Transaction(string transactionId, string fromUser, string toUser, decimal amount, bool isCoinbase = false, decimal fee = 0m)
+    public Transaction(
+        string transactionId,
+        string fromUser,
+        string toUser,
+        decimal amount,
+        bool isCoinbase = false,
+        decimal fee = 0m)
     {
         TransactionId = transactionId;
         FromUser = fromUser;
         ToUser = toUser;
         Amount = amount;
-        Fee = fee;
         IsCoinbase = isCoinbase;
+        Fee = fee;
     }
 
-    public bool IsValid()
+    private string GetSigningData()
+    {
+        return $"{TransactionId}|{FromUser}|{ToUser}|" +
+               $"{Amount.ToString(System.Globalization.CultureInfo.InvariantCulture)}|" +
+               $"{Fee.ToString(System.Globalization.CultureInfo.InvariantCulture)}|" +
+               $"{IsCoinbase}";
+    }
+
+    // Підпис транзакції гаманцем відправника
+    public void Sign(Wallet wallet)
     {
         if (IsCoinbase)
-            return !string.IsNullOrWhiteSpace(TransactionId)
-                && FromUser == "COINBASE"
-                && !string.IsNullOrWhiteSpace(ToUser)
-                && Amount > 0 && Fee == 0m;
+            throw new InvalidOperationException(
+                "Coinbase-транзакція не потребує підпису.");
 
-        return !string.IsNullOrWhiteSpace(TransactionId)
-            && !string.IsNullOrWhiteSpace(FromUser)
-            && !string.IsNullOrWhiteSpace(ToUser)
-            && FromUser != ToUser
-            && Amount > 0
-            && Fee >= 0;
+
+        PublicKey = wallet.PublicKey;
+
+        byte[] data = Encoding.UTF8.GetBytes(GetSigningData());
+        Signature = Convert.ToBase64String(wallet.SignData(data));
+    }
+
+    // Перевірка цифрового підпису
+    public bool VerifySignature()
+    {
+        if (IsCoinbase)
+            return FromUser == "COINBASE" &&
+                   !string.IsNullOrWhiteSpace(ToUser);
+
+        try
+        {
+            if (string.IsNullOrWhiteSpace(PublicKey) ||
+                string.IsNullOrWhiteSpace(Signature))
+                return false;
+
+            byte[] publicKeyBytes =
+                Convert.FromBase64String(PublicKey);
+
+            string address = Convert.ToHexString(
+                SHA256.HashData(publicKeyBytes));
+
+            if (!string.Equals(address, FromUser,
+                StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            using ECDsa publicKey = ECDsa.Create();
+            publicKey.ImportSubjectPublicKeyInfo(
+                publicKeyBytes, out _);
+
+            byte[] data = Encoding.UTF8.GetBytes(GetSigningData());
+            byte[] signatureBytes =
+                Convert.FromBase64String(Signature);
+
+            return publicKey.VerifyData(
+                data, signatureBytes, HashAlgorithmName.SHA256);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    // Перевірка основних параметрів транзакції
+    public bool IsValid()
+    {
+        if (string.IsNullOrWhiteSpace(TransactionId) ||
+            string.IsNullOrWhiteSpace(FromUser) ||
+            string.IsNullOrWhiteSpace(ToUser))
+            return false;
+
+        if (Amount <= 0 || Fee < 0)
+            return false;
+
+        if (IsCoinbase)
+            return FromUser == "COINBASE" &&
+                   Fee == 0;
+
+        return FromUser != ToUser;
     }
 }
+
 
 class Block
 {
@@ -268,6 +472,60 @@ class Blockchain
     public int Difficulty { get; set; } = 2;
     public int MaxTransactionsPerBlock { get; set; } = 4;
     private readonly MerkleService _merkleService = new();
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true
+    };
+
+    // Зберігає Blockchain у JSON-файл.
+    public void SaveToFile(string filePath)
+    {
+        string? directory = Path.GetDirectoryName(filePath);
+
+        if (!string.IsNullOrEmpty(directory))
+            Directory.CreateDirectory(directory);
+
+        string json = JsonSerializer.Serialize(this, JsonOptions);
+
+        string tempFile = filePath + ".tmp";
+        File.WriteAllText(tempFile, json);
+        File.Move(tempFile, filePath, true);
+    }
+
+    // Завантажує Blockchain із JSON-файлу.
+    public bool LoadFromFile(string filePath)
+    {
+        if (!File.Exists(filePath))
+            return false;
+
+        try
+        {
+            string json = File.ReadAllText(filePath);
+
+            Blockchain? loaded = JsonSerializer.Deserialize<Blockchain>(
+                json, JsonOptions);
+
+            if (loaded == null || !loaded.IsValid())
+                return false;
+
+            Chain = loaded.Chain;
+            Difficulty = loaded.Difficulty;
+            MaxTransactionsPerBlock = loaded.MaxTransactionsPerBlock;
+
+            return true;
+        }
+        catch (Exception ex) when (
+            ex is IOException ||
+            ex is JsonException ||
+            ex is UnauthorizedAccessException ||
+            ex is ArgumentException)
+        {
+            Console.WriteLine($"Помилка завантаження Blockchain: {ex.Message}");
+            return false;
+        }
+    }
+
 
     public void AddBlock(string data, string author, List<Transaction>? transactions = null)
     {
@@ -596,16 +854,31 @@ class MiningService
 
 
 // Транзакція в Mempool зберігає час додавання для контролю TTL.
+
 class PendingTransaction
 {
-    public Transaction Transaction { get; }
+    public Transaction Transaction { get; set; }
     public DateTime AddedAtUtc { get; set; }
+
+    public PendingTransaction()
+    {
+        Transaction = null!;
+    }
 
     public PendingTransaction(Transaction transaction)
     {
         Transaction = transaction;
         AddedAtUtc = DateTime.UtcNow;
     }
+}
+
+
+
+class MempoolSaveData
+{
+    public List<PendingTransaction> Pending { get; set; } = new();
+    public Dictionary<string, decimal> Balances { get; set; } = new();
+    public int RemovedTransactions { get; set; }
 }
 
 // Mempool резервує кошти для непідтверджених транзакцій.
@@ -717,6 +990,95 @@ class MempoolService
         foreach (PendingTransaction pending in _pending)
             pending.AddedAtUtc = DateTime.UtcNow.AddSeconds(-61);
     }
+
+    public void SaveToFile(string filePath)
+    {
+        CleanExpiredTransactions();
+
+        string? directory = Path.GetDirectoryName(filePath);
+
+        if (!string.IsNullOrEmpty(directory))
+            Directory.CreateDirectory(directory);
+
+        MempoolSaveData data = new MempoolSaveData
+        {
+            Pending = _pending,
+            Balances = _balances,
+            RemovedTransactions = RemovedTransactions
+        };
+
+        string json = JsonSerializer.Serialize(data, new JsonSerializerOptions
+        {
+            WriteIndented = true
+        });
+
+        string tempFile = filePath + ".tmp";
+        File.WriteAllText(tempFile, json);
+        File.Move(tempFile, filePath, true);
+    }
+
+    public bool LoadFromFile(string filePath)
+    {
+        if (!File.Exists(filePath))
+            return false;
+
+        try
+        {
+            string json = File.ReadAllText(filePath);
+
+            MempoolSaveData? data =
+                JsonSerializer.Deserialize<MempoolSaveData>(json);
+
+            if (data == null || data.Pending == null || data.Balances == null)
+                return false;
+
+            foreach (PendingTransaction pending in data.Pending)
+            {
+                if (pending.Transaction == null ||
+                    !pending.Transaction.IsValid() ||
+                    !pending.Transaction.VerifySignature())
+                    return false;
+            }
+
+            _pending.Clear();
+            _balances.Clear();
+
+            _pending.AddRange(data.Pending);
+            foreach (var balance in data.Balances)
+                _balances[balance.Key] = balance.Value;
+
+            RemovedTransactions = data.RemovedTransactions;
+
+            CleanExpiredTransactions();
+            return true;
+        }
+        catch (Exception ex) when (
+            ex is IOException ||
+            ex is JsonException ||
+            ex is UnauthorizedAccessException ||
+            ex is ArgumentException)
+        {
+            Console.WriteLine($"Помилка завантаження Mempool: {ex.Message}");
+            return false;
+        }
+    }
+    public List<Transaction> GetPendingTransactions()
+    {
+        CleanExpiredTransactions();
+        return _pending.Select(p => p.Transaction).ToList();
+    }
+
+    public void ImportPendingTransactions(IEnumerable<Transaction> transactions)
+    {
+        foreach (var transaction in transactions)
+        {
+            if (!_pending.Any(p =>
+                p.Transaction.TransactionId == transaction.TransactionId))
+            {
+                AddTransaction(transaction);
+            }
+        }
+    }
 }
 
 class TicketOrder
@@ -782,20 +1144,38 @@ class TicketOffice
     }
 }
 
-
-// Універсальне мережеве повідомлення для обміну між вузлами.
-class NetworkMessage
+public class NetworkMessage
 {
     public string Type { get; set; } = "";
-    public string MessageId { get; set; } = "";
+    public string MessageId { get; set; } = Guid.NewGuid().ToString();
+    public string? Payload { get; set; }
+
+    public static NetworkMessage Create(string type, object? data = null)
+    {
+        return new NetworkMessage
+        {
+            Type = type,
+            Payload = data == null ? null : JsonSerializer.Serialize(data)
+        };
+    }
+
+    public T? GetPayload<T>()
+    {
+        if (string.IsNullOrWhiteSpace(Payload))
+            return default;
+
+        return JsonSerializer.Deserialize<T>(Payload);
+    }
 }
 
 class PeerInfo
 {
-    public string Host { get; set; }
+    public string Host { get; set; } = "";
     public int Port { get; set; }
     public string Status { get; set; } = "UNKNOWN";
     public double? ResponseTimeMs { get; set; }
+
+    public PeerInfo() { }
 
     public PeerInfo(string host, int port)
     {
@@ -805,204 +1185,401 @@ class PeerInfo
 
     public override string ToString() =>
         $"{Host}:{Port} | {Status}" +
-        (ResponseTimeMs.HasValue ? $" | {ResponseTimeMs.Value:F2} ms" : " | Час відповіді: немає");
+        (ResponseTimeMs.HasValue
+            ? $" | {ResponseTimeMs.Value:F2} ms"
+            : " | Час відповіді: немає");
 }
 
-// P2P-сервіс: TCP listener, реєстр вузлів та перевірка доступності через PING/PONG.
 class P2PService : IDisposable
 {
-    private readonly List<PeerInfo> _peers = new();
-    private readonly object _peersLock = new();
-    private TcpListener? _listener;
-    private CancellationTokenSource? _listenerCts;
-    private bool _disposed;
-    private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNameCaseInsensitive = true };
+    private readonly List<PeerInfo> _peers = new List<PeerInfo>();
+    private System.Net.Sockets.TcpListener? _listener;
+    private Blockchain? _blockchain;
+    private MempoolService? _mempool;
+
+    public List<PeerInfo> Peers => _peers;
 
     public void AddPeer(string host, int port)
     {
-        if (string.IsNullOrWhiteSpace(host)) throw new ArgumentException("Host не може бути порожнім.");
-        if (port < 1 || port > 65535) throw new ArgumentOutOfRangeException(nameof(port));
-        lock (_peersLock)
+        if (_peers.Any(p => p.Host == host && p.Port == port))
         {
-            if (_peers.Any(p => p.Host.Equals(host, StringComparison.OrdinalIgnoreCase) && p.Port == port))
-                throw new InvalidOperationException("Цей вузол уже зареєстрований.");
-            _peers.Add(new PeerInfo(host, port));
+            Console.WriteLine("Такий вузол вже існує.");
+            return;
         }
-        Console.WriteLine($"Вузол {host}:{port} зареєстровано.");
+
+        var peer = new PeerInfo(host, port)
+        {
+            Status = "UNKNOWN"
+        };
+
+        _peers.Add(peer);
+
+        Console.WriteLine($"Додано вузол: {host}:{port}");
     }
-
-    public void StartListening(int port)
+    public void StartListening(int port, Blockchain blockchain, MempoolService mempool)
     {
-        if (port < 1 || port > 65535) throw new ArgumentOutOfRangeException(nameof(port));
-        if (_listener != null) throw new InvalidOperationException("P2P listener уже запущений.");
+        _blockchain = blockchain;
+        _mempool = mempool;
 
-        _listener = new TcpListener(IPAddress.Any, port);
+        _listener = new System.Net.Sockets.TcpListener(
+            System.Net.IPAddress.Any, port);
+
         _listener.Start();
-        _listenerCts = new CancellationTokenSource();
-        _ = AcceptLoopAsync(_listener, _listenerCts.Token);
-        Console.WriteLine($"P2P listener запущено на порту {port}.");
+
+        Console.WriteLine($"P2P-вузол запущено на порті {port}.");
+
+        _ = Task.Run(async () =>
+        {
+            while (true)
+            {
+                try
+                {
+                    var client = await _listener.AcceptTcpClientAsync();
+                    _ = HandleClientAsync(client);
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine("Помилка P2P-сервера: " + ex.Message);
+                }
+            }
+        });
     }
 
-    private async Task AcceptLoopAsync(TcpListener listener, CancellationToken token)
+
+    private async Task HandleClientAsync(TcpClient client)
     {
-        while (!token.IsCancellationRequested)
+        try
         {
-            try
+            using (client)
+            using (var stream = client.GetStream())
+            using (var reader = new StreamReader(stream))
+            using (var writer = new StreamWriter(stream) { AutoFlush = true })
             {
-                TcpClient client = await listener.AcceptTcpClientAsync(token);
-                _ = HandleClientAsync(client, token);
+                string? line = await reader.ReadLineAsync();
+
+                if (string.IsNullOrWhiteSpace(line))
+                    return;
+
+                var message =
+                    System.Text.Json.JsonSerializer.Deserialize<NetworkMessage>(line);
+
+                if (message == null)
+                    return;
+
+                NetworkMessage response;
+
+                switch (message.Type)
+                {
+                    case "PING":
+                        response = NetworkMessage.Create("PONG");
+                        break;
+
+                    case "GET_PEERS":
+                        response = NetworkMessage.Create("PEERS", _peers);
+                        break;
+
+                    case "GET_CHAIN":
+                        response = NetworkMessage.Create(
+                            "CHAIN",
+                            _blockchain?.Chain ?? new List<Block>());
+                        break;
+
+                    case "GET_MEMPOOL":
+                        response = NetworkMessage.Create(
+                            "MEMPOOL",
+                            _mempool?.GetPendingTransactions() ?? new List<Transaction>());
+                        break;
+
+                    case "NEW_TRANSACTION":
+                        var newTransaction = message.GetPayload<Transaction>();
+
+                        if (newTransaction != null && _mempool != null)
+                        {
+                            _mempool.ImportPendingTransactions(
+                                new List<Transaction> { newTransaction });
+
+                            response = NetworkMessage.Create("TX_ACCEPTED");
+                        }
+                        else
+                        {
+                            response = NetworkMessage.Create("TX_REJECTED");
+                        }
+                        break;
+
+                    case "NEW_CHAIN":
+                        var receivedChain = message.GetPayload<List<Block>>();
+
+                        if (receivedChain != null)
+                        {
+                            var tempBlockchain = new Blockchain
+                            {
+                                Chain = receivedChain
+                            };
+
+                            if (tempBlockchain.IsValid() &&
+                                _blockchain != null &&
+                                receivedChain.Count > _blockchain.Chain.Count)
+                            {
+                                _blockchain.Chain = receivedChain;
+                                response = NetworkMessage.Create("CHAIN_ACCEPTED");
+                            }
+                            else
+                            {
+                                response = NetworkMessage.Create("CHAIN_REJECTED");
+                            }
+                        }
+                        else
+                        {
+                            response = NetworkMessage.Create("CHAIN_REJECTED");
+                        }
+                        break;
+
+                    default:
+                        response = NetworkMessage.Create("UNKNOWN");
+                        break;
+                }
+
+                string json =
+                    System.Text.Json.JsonSerializer.Serialize(response);
+
+                await writer.WriteLineAsync(json);
             }
-            catch (OperationCanceledException) { break; }
-            catch (ObjectDisposedException) { break; }
-            catch (SocketException) when (token.IsCancellationRequested) { break; }
-            catch (Exception ex) { Console.WriteLine($"P2P listener error: {ex.Message}"); }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("Помилка обробки повідомлення: " + ex.Message);
         }
     }
 
-    private async Task HandleClientAsync(TcpClient client, CancellationToken token)
-    {
-        using (client)
-        using (NetworkStream stream = client.GetStream())
-        using (var reader = new StreamReader(stream, Encoding.UTF8, false, 1024, true))
-        using (var writer = new StreamWriter(stream, new UTF8Encoding(false), 1024, true) { AutoFlush = true })
-        {
-            try
-            {
-                string? line = await reader.ReadLineAsync().WaitAsync(token);
-                if (string.IsNullOrWhiteSpace(line)) return;
-                NetworkMessage? message = JsonSerializer.Deserialize<NetworkMessage>(line, JsonOptions);
-                if (message != null) await ProcessMessage(message, writer);
-            }
-            catch (OperationCanceledException) { }
-            catch (Exception ex) { Console.WriteLine($"Помилка обробки TCP-повідомлення: {ex.Message}"); }
-        }
-    }
 
-    // Єдиний обробник протоколу. PONG повертається в тому самому TCP-з'єднанні.
-    private async Task ProcessMessage(NetworkMessage message, StreamWriter writer)
+    private async Task<NetworkMessage?> SendMessageAsync(
+        PeerInfo peer, NetworkMessage message)
     {
-        switch (message.Type.ToUpperInvariant())
+        try
         {
-            case "PING":
-                Console.WriteLine($"Отримано PING ({message.MessageId}). Надсилаємо PONG.");
-                var pong = new NetworkMessage { Type = "PONG", MessageId = message.MessageId };
-                await writer.WriteLineAsync(JsonSerializer.Serialize(pong));
-                break;
-            case "PONG":
-                Console.WriteLine($"Отримано PONG ({message.MessageId}).");
-                break;
-            default:
-                Console.WriteLine($"Невідомий тип мережевого повідомлення: {message.Type}");
-                break;
+            using var client = new System.Net.Sockets.TcpClient();
+
+            await client.ConnectAsync(peer.Host, peer.Port);
+
+            using var stream = client.GetStream();
+            using var reader = new System.IO.StreamReader(stream);
+            using var writer = new System.IO.StreamWriter(stream)
+            {
+                AutoFlush = true
+            };
+
+            string json =
+                System.Text.Json.JsonSerializer.Serialize(message);
+
+            await writer.WriteLineAsync(json);
+
+            string? response = await reader.ReadLineAsync();
+
+            if (string.IsNullOrWhiteSpace(response))
+                return null;
+
+            return System.Text.Json.JsonSerializer
+                .Deserialize<NetworkMessage>(response);
+        }
+        catch
+        {
+            peer.Status = "OFFLINE";
+            return null;
         }
     }
 
     public async Task CheckPeersAsync()
     {
-        List<PeerInfo> peers;
-        lock (_peersLock)
-            peers = _peers.ToList();
-
-        if (peers.Count == 0)
+        foreach (var peer in _peers)
         {
-            Console.WriteLine("Немає зареєстрованих вузлів. Спочатку додайте вузол через меню.");
-            return;
-        }
+            var response = await SendMessageAsync(
+                peer, NetworkMessage.Create("PING"));
 
-        Console.WriteLine("\n========== CHECK PEERS ==========");
-
-        // Перевіряємо кожну зареєстровану ноду окремим PING-запитом.
-        // Тайм-аут 3 секунди охоплює встановлення TCP-з'єднання та очікування PONG.
-        foreach (PeerInfo peer in peers)
-        {
-            peer.Status = "OFFLINE";
-            peer.ResponseTimeMs = null;
-
-            try
+            if (response?.Type == "PONG")
             {
-                using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                using var client = new TcpClient();
-
-                await client.ConnectAsync(peer.Host, peer.Port, timeoutCts.Token);
-
-                using NetworkStream stream = client.GetStream();
-                using var reader = new StreamReader(
-                    stream, Encoding.UTF8, false, 1024, leaveOpen: true);
-                using var writer = new StreamWriter(
-                    stream, new UTF8Encoding(false), 1024, leaveOpen: true)
-                {
-                    AutoFlush = true
-                };
-
-                var ping = new NetworkMessage
-                {
-                    Type = "PING",
-                    MessageId = Guid.NewGuid().ToString("N")
-                };
-
-                // Вимірюємо саме час відправлення PING -> отримання PONG,
-                // не включаючи час встановлення TCP-з'єднання.
-                var stopwatch = Stopwatch.StartNew();
-
-                string pingJson = JsonSerializer.Serialize(ping);
-                await writer.WriteLineAsync(pingJson.AsMemory(), timeoutCts.Token);
-
-                string? responseLine =
-                    await reader.ReadLineAsync().WaitAsync(timeoutCts.Token);
-
-                stopwatch.Stop();
-
-                if (string.IsNullOrWhiteSpace(responseLine))
-                    throw new IOException("Вузол не надіслав відповідь PONG.");
-
-                NetworkMessage? response =
-                    JsonSerializer.Deserialize<NetworkMessage>(responseLine, JsonOptions);
-
-                if (response == null)
-                    throw new IOException("Отримано порожнє або некоректне повідомлення.");
-
-                // PONG обробляється тим самим універсальним ProcessMessage().
-                await ProcessMessage(response, writer);
-
-                if (response.Type.Equals("PONG", StringComparison.OrdinalIgnoreCase)
-                    && response.MessageId == ping.MessageId)
-                {
-                    peer.Status = "ONLINE";
-                    peer.ResponseTimeMs = stopwatch.Elapsed.TotalMilliseconds;
-                }
-                else
-                {
-                    throw new IOException("Отримано неочікувану відповідь замість відповідного PONG.");
-                }
+                peer.Status = "ONLINE";
+                Console.WriteLine($"{peer.Host}:{peer.Port} — ONLINE");
             }
-            catch (OperationCanceledException)
+            else
             {
-                // Підключення або відповідь не надійшли за 3 секунди.
                 peer.Status = "OFFLINE";
-                peer.ResponseTimeMs = null;
+                Console.WriteLine($"{peer.Host}:{peer.Port} — OFFLINE");
             }
-            catch (Exception)
-            {
-                // Вузол недоступний, TCP-з'єднання неможливе або відповідь некоректна.
-                peer.Status = "OFFLINE";
-                peer.ResponseTimeMs = null;
-            }
-
-            Console.WriteLine(peer);
         }
-
-        Console.WriteLine("=================================\n");
     }
 
+    public async Task DiscoverPeersAsync()
+    {
+        foreach (var peer in _peers.ToList())
+        {
+            var response = await SendMessageAsync(
+                peer, NetworkMessage.Create("GET_PEERS"));
+
+            if (response == null || response.Type != "PEERS")
+                continue;
+
+            var discovered = response.GetPayload<List<PeerInfo>>();
+
+            if (discovered == null)
+                continue;
+
+            foreach (var newPeer in discovered)
+            {
+                if (!_peers.Any(p =>
+                    p.Host == newPeer.Host && p.Port == newPeer.Port))
+                {
+                    _peers.Add(newPeer);
+                    Console.WriteLine(
+                        $"Знайдено новий вузол: {newPeer.Host}:{newPeer.Port}");
+                }
+            }
+        }
+    }
+
+    public async Task SyncBlockchainAsync(Blockchain blockchain)
+    {
+        foreach (var peer in _peers)
+        {
+            var response = await SendMessageAsync(
+                peer, NetworkMessage.Create("GET_CHAIN"));
+
+            if (response == null || response.Type != "CHAIN")
+                continue;
+
+            var receivedChain =
+                response.GetPayload<List<Block>>();
+
+            if (receivedChain == null ||
+                receivedChain.Count <= blockchain.Chain.Count)
+                continue;
+
+            var oldChain = blockchain.Chain.ToList();
+
+            blockchain.Chain.Clear();
+            blockchain.Chain.AddRange(receivedChain);
+
+            if (blockchain.IsValid())
+            {
+                Console.WriteLine(
+                    $"Блокчейн синхронізовано з {peer.Host}:{peer.Port}.");
+                return;
+            }
+
+            blockchain.Chain.Clear();
+            blockchain.Chain.AddRange(oldChain);
+
+            Console.WriteLine("Отриманий блокчейн не пройшов перевірку.");
+        }
+
+        Console.WriteLine("Не вдалося синхронізувати блокчейн.");
+    }
+    public async Task SyncMempoolAsync(MempoolService mempool)
+    {
+        foreach (var peer in _peers)
+        {
+            var response = await SendMessageAsync(
+                peer,
+                NetworkMessage.Create("GET_MEMPOOL"));
+
+            if (response == null || response.Type != "MEMPOOL")
+                continue;
+
+            var transactions =
+                response.GetPayload<List<Transaction>>();
+
+            if (transactions == null)
+                continue;
+
+            mempool.ImportPendingTransactions(transactions);
+
+            Console.WriteLine(
+                $"Mempool синхронізовано з {peer.Host}:{peer.Port}");
+        }
+    }
+    public async Task BroadcastTransactionAsync(Transaction transaction)
+    {
+        foreach (var peer in _peers)
+        {
+            var response = await SendMessageAsync(
+                peer,
+                NetworkMessage.Create("NEW_TRANSACTION", transaction));
+
+            if (response?.Type == "TX_ACCEPTED")
+            {
+                Console.WriteLine(
+                    $"Транзакцію передано вузлу {peer.Host}:{peer.Port}");
+            }
+        }
+    }
+    public void SavePeers(string filePath)
+    {
+        string json = System.Text.Json.JsonSerializer.Serialize(
+            _peers,
+            new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
+
+        File.WriteAllText(filePath, json);
+        Console.WriteLine("Список P2P-вузлів збережено.");
+    }
+    public void LoadPeers(string filePath)
+    {
+        if (!File.Exists(filePath))
+            return;
+
+        try
+        {
+            string json = File.ReadAllText(filePath);
+
+            var loadedPeers =
+                System.Text.Json.JsonSerializer.Deserialize<List<PeerInfo>>(json);
+
+            if (loadedPeers == null)
+                return;
+
+            foreach (var peer in loadedPeers)
+            {
+                if (!_peers.Any(p =>
+                    p.Host == peer.Host && p.Port == peer.Port))
+                {
+                    _peers.Add(peer);
+                }
+            }
+
+            Console.WriteLine($"Завантажено вузлів: {_peers.Count}.");
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("Помилка завантаження вузлів: " + ex.Message);
+        }
+    }
+    public async Task BroadcastBlockchainAsync(Blockchain blockchain)
+    {
+        foreach (var peer in _peers)
+        {
+            var response = await SendMessageAsync(
+                peer,
+                NetworkMessage.Create("NEW_CHAIN", blockchain.Chain));
+
+            if (response?.Type == "CHAIN_ACCEPTED")
+            {
+                Console.WriteLine(
+                    $"Блокчейн передано вузлу {peer.Host}:{peer.Port}");
+            }
+        }
+    }
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        _listenerCts?.Cancel();
-        _listener?.Stop();
-        _listenerCts?.Dispose();
+        try
+        {
+            _listener?.Stop();
+            Console.WriteLine("P2P listener зупинено.");
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("Помилка зупинки P2P: " + ex.Message);
+        }
     }
 }
+
 
 class Program
 {
@@ -1149,68 +1726,143 @@ class Program
         Console.WriteLine("==========================================\n");
     }
 
+
     static async Task Main()
     {
         using P2PService p2p = new P2PService();
+        string peersFile = "peers.json";
+        p2p.LoadPeers(peersFile);
+
+        // Папка для локальних даних вузла
+        string dataDirectory = Path.Combine(
+            AppContext.BaseDirectory, "NodeData");
+
+        Directory.CreateDirectory(dataDirectory);
+
+        string walletFile = Path.Combine(
+            dataDirectory, "wallets.json");
+
+        string blockchainFile = Path.Combine(
+            dataDirectory, "blockchain.json");
+
+        string mempoolFile = Path.Combine(
+            dataDirectory, "mempool.json");
+        // Завантаження або створення гаманців
+        using WalletManager walletManager = new WalletManager();
+
+        bool walletsLoaded = walletManager.LoadFromFile(walletFile);
+
+        if (!walletsLoaded)
+        {
+            Console.WriteLine("Створюємо нові гаманці.");
+
+            for (int i = 0; i < 6; i++)
+                walletManager.CreateWallet();
+
+            walletManager.SaveToFile(walletFile);
+        }
+
+        // Перевіряємо, що є всі шість демонстраційних гаманців
+        while (walletManager.Wallets.Count < 6)
+            walletManager.CreateWallet();
+
+        walletManager.SaveToFile(walletFile);
+
+        Wallet alice = walletManager.Wallets[0];
+        Wallet bob = walletManager.Wallets[1];
+        Wallet olena = walletManager.Wallets[2];
+        Wallet petro = walletManager.Wallets[3];
+        Wallet shop = walletManager.Wallets[4];
+        Wallet delivery = walletManager.Wallets[5];
+
+        Console.WriteLine("\n========== WALLETS ==========");
+        walletManager.PrintWallets();
+
         RunWalletSignatureTests();
 
-        using Wallet alice = new Wallet();
-        using Wallet bob = new Wallet();
-        using Wallet olena = new Wallet();
-        using Wallet petro = new Wallet();
-        using Wallet shop = new Wallet();
-        using Wallet delivery = new Wallet();
-
+        // Завантаження або створення Blockchain
         Blockchain blockchain = new Blockchain();
-        MempoolService mempool = new MempoolService(blockchain, (alice.Address, 50m), (bob.Address, 0m), (petro.Address, 0m));
 
-        // Кожна транзакція підписана закритим ключем гаманця-відправника.
-        blockchain.AddBlock("Genesis", "System", new List<Transaction>
+        bool blockchainLoaded =
+            blockchain.LoadFromFile(blockchainFile);
+
+        if (blockchainLoaded)
+        {
+            Console.WriteLine("\nBlockchain успішно відновлено.");
+        }
+        else
+        {
+            Console.WriteLine("\nСтворюємо новий Blockchain.");
+
+            blockchain.AddBlock("Genesis", "System", new List<Transaction>
         {
             CreateSignedTransaction("TX001", alice, bob.Address, 1000),
             CreateSignedTransaction("TX002", alice, olena.Address, 1500)
         });
-        blockchain.AddBlock("Переказ коштів", "Alice", new List<Transaction>
+
+            blockchain.AddBlock("Переказ коштів", "Alice", new List<Transaction>
         {
             CreateSignedTransaction("TX003", bob, petro.Address, 500),
             CreateSignedTransaction("TX004", olena, alice.Address, 250)
         });
-        blockchain.AddBlock("Покупка навушників", "Olena", new List<Transaction>
+
+            blockchain.AddBlock("Покупка навушників", "Olena", new List<Transaction>
         {
             CreateSignedTransaction("TX005", petro, olena.Address, 1200),
             CreateSignedTransaction("TX006", alice, shop.Address, 800)
         });
-        blockchain.AddBlock("Переказ коштів", "Petro", new List<Transaction>
+
+            blockchain.AddBlock("Переказ коштів", "Petro", new List<Transaction>
         {
             CreateSignedTransaction("TX007", olena, petro.Address, 700),
             CreateSignedTransaction("TX008", petro, alice.Address, 300)
         });
-        blockchain.AddBlock("Оплата доставки", "Alice", new List<Transaction>
+
+            blockchain.AddBlock("Оплата доставки", "Alice", new List<Transaction>
         {
             CreateSignedTransaction("TX009", alice, delivery.Address, 150),
             CreateSignedTransaction("TX010", olena, delivery.Address, 100)
         });
 
-        Console.WriteLine("=== BLOCKCHAIN ===");
+            blockchain.SaveToFile(blockchainFile);
+        }
+
+        // Створення Mempool
+        MempoolService mempool = new MempoolService(
+            blockchain,
+            (alice.Address, 50m),
+            (bob.Address, 0m),
+            (petro.Address, 0m));
+        bool mempoolLoaded = mempool.LoadFromFile(mempoolFile);
+
+        Console.WriteLine(mempoolLoaded
+            ? "Mempool успішно відновлено."
+            : "Mempool буде створено з нуля.");
+
+        Console.WriteLine("\n=== BLOCKCHAIN ===");
         blockchain.PrintChain();
 
         bool firstAudit = blockchain.AuditBlockchain();
         blockchain.PrintReport(firstAudit);
 
-        // Демонстрація підміни суми після створення підпису та блоку.
-        Console.WriteLine("\n=== TAMPERING TEST ===");
-        Console.WriteLine("Змінюємо Amount транзакції TX005 у блоці #2: 1200 -> 9999");
-        blockchain.Chain[2].Transactions[0].Amount = 9999;
+        // Демонстрація підміни даних вимкнена,
+        // щоб не псувати збережений Blockchain.
 
-        bool secondAudit = blockchain.AuditBlockchain();
-        blockchain.PrintReport(secondAudit);
+        // Асинхронний майнінг виконується лише під час першого запуску
+        if (!blockchainLoaded)
+        {
+            Console.WriteLine("\n=== ASYNC MINING ===");
 
-        // Асинхронний майнінг зберігає попередню демонстрацію.
-        Console.WriteLine("\n=== ASYNC MINING ===");
-        await blockchain.AddBlockAsync("Async record", "Alice", 2);
-        Console.WriteLine($"Block #{blockchain.Chain[^1].Index} mined.");
+            await blockchain.AddBlockAsync(
+                "Async record", "Alice", 2);
 
-        // Консольне меню для перевірки кількості створених монет.
+            Console.WriteLine(
+                $"Block #{blockchain.Chain[^1].Index} mined.");
+
+            blockchain.SaveToFile(blockchainFile);
+        }
+
+        // Головне меню
         while (true)
         {
             Console.WriteLine("\n========== BLOCKCHAIN MENU ==========");
@@ -1228,28 +1880,57 @@ class Program
             Console.WriteLine("12. Check Peers (PING/PONG)");
             Console.WriteLine("13. Додати P2P-вузол (host:port)");
             Console.WriteLine("14. Запустити P2P listener");
+            Console.WriteLine("15. Автоматичне виявлення інших P2P-вузлів");
+            Console.WriteLine("16. Синхронізувати блокчейн з іншими вузлами");
+            Console.WriteLine("17. Синхронізувати Mempool з іншими вузлами");
             Console.WriteLine("0. Вихід");
+
             Console.Write("Ваш вибір: ");
             string? choice = Console.ReadLine();
 
-            if (choice == "0") break;
+            if (choice == "0")
+            {
+                blockchain.SaveToFile(blockchainFile);
+                walletManager.SaveToFile(walletFile);
+                mempool.SaveToFile(mempoolFile);
+
+                Console.WriteLine("Дані збережено.");
+                p2p.SavePeers(peersFile);
+                break;
+            }
 
             switch (choice)
             {
                 case "1":
                     blockchain.AddMiningRewardBlock(bob.Address, 10m);
-                    Console.WriteLine("Блок успішно замайнено. Винагорода Bob: 10 монет.");
+                    await p2p.BroadcastBlockchainAsync(blockchain);
+                    blockchain.SaveToFile(blockchainFile);
+                    Console.WriteLine(
+                        "Блок успішно замайнено. Винагорода Bob: 10 монет.");
                     break;
 
                 case "2":
                     Console.Write("Введіть суму переказу: ");
-                    if (decimal.TryParse(Console.ReadLine(), out decimal amount) && amount > 0)
+
+                    if (decimal.TryParse(Console.ReadLine(), out decimal amount)
+                        && amount > 0)
                     {
-                        Transaction transfer = CreateSignedTransaction($"TRANSFER-{Guid.NewGuid():N}", alice, bob.Address, amount);
-                        blockchain.AddBlock("Звичайний переказ Alice -> Bob", "Alice", new List<Transaction> { transfer });
-                        Console.WriteLine("Звичайний переказ додано до блоку. Coinbase-статистика не змінюється.");
+                        Transaction transfer = CreateSignedTransaction(
+                            $"TRANSFER-{Guid.NewGuid():N}",
+                            alice, bob.Address, amount);
+
+                        blockchain.AddBlock(
+                            "Звичайний переказ Alice -> Bob",
+                            "Alice",
+                            new List<Transaction> { transfer });
+                        await p2p.BroadcastBlockchainAsync(blockchain);
+
+                        Console.WriteLine("Звичайний переказ додано до блоку.");
                     }
-                    else Console.WriteLine("Некоректна сума.");
+                    else
+                    {
+                        Console.WriteLine("Некоректна сума.");
+                    }
                     break;
 
                 case "3":
@@ -1258,30 +1939,67 @@ class Program
 
                 case "4":
                     decimal before = blockchain.GetTotalMinedCoins();
-                    blockchain.AddMiningRewardBlock(bob.Address, 10m);
-                    blockchain.AddMiningRewardBlock(bob.Address, 10m);
-                    decimal afterTwoBlocks = blockchain.GetTotalMinedCoins();
-                    Console.WriteLine($"Після двох блоків: {afterTwoBlocks:F2} монет (приріст {afterTwoBlocks - before:F2}).");
 
-                    decimal beforeTransfer = blockchain.GetTotalMinedCoins();
-                    Transaction testTransfer = CreateSignedTransaction($"TEST-TRANSFER-{Guid.NewGuid():N}", alice, bob.Address, 1m);
-                    blockchain.AddBlock("Тестовий звичайний переказ", "Alice", new List<Transaction> { testTransfer });
-                    decimal afterTransfer = blockchain.GetTotalMinedCoins();
-                    Console.WriteLine($"До звичайного переказу: {beforeTransfer:F2}; після: {afterTransfer:F2}.");
-                    Console.WriteLine(afterTransfer == beforeTransfer
-                        ? "[OK] Звичайний переказ не змінив кількість створених монет."
-                        : "[ERROR] Статистика майнінгу змінилася!");
+                    blockchain.AddMiningRewardBlock(bob.Address, 10m);
+                    blockchain.AddMiningRewardBlock(bob.Address, 10m);
+
+                    decimal afterTwoBlocks =
+                        blockchain.GetTotalMinedCoins();
+
+                    Console.WriteLine(
+                        $"Після двох блоків: {afterTwoBlocks:F2} монет " +
+                        $"(приріст {afterTwoBlocks - before:F2}).");
+
+                    decimal beforeTransfer =
+                        blockchain.GetTotalMinedCoins();
+
+                    Transaction testTransfer = CreateSignedTransaction(
+                        $"TEST-TRANSFER-{Guid.NewGuid():N}",
+                        alice, bob.Address, 1m);
+
+                    blockchain.AddBlock(
+                        "Тестовий звичайний переказ",
+                        "Alice",
+                        new List<Transaction> { testTransfer });
+
+                    decimal afterTransfer =
+                        blockchain.GetTotalMinedCoins();
+
+                    Console.WriteLine(
+                        $"До звичайного переказу: {beforeTransfer:F2}; " +
+                        $"після: {afterTransfer:F2}.");
+
+                    Console.WriteLine(
+                        afterTransfer == beforeTransfer
+                            ? "[OK] Звичайний переказ не змінив кількість створених монет."
+                            : "[ERROR] Статистика майнінгу змінилася!");
+
+                    await p2p.BroadcastBlockchainAsync(blockchain);
                     blockchain.PrintMiningStatistics();
                     break;
 
                 case "5":
                     Console.Write("Сума переказу Alice -> Bob: ");
-                    if (decimal.TryParse(Console.ReadLine(), out decimal mempoolAmount) && mempoolAmount > 0)
+
+                    if (decimal.TryParse(
+                        Console.ReadLine(),
+                        out decimal mempoolAmount) && mempoolAmount > 0)
                     {
-                        Transaction pending = CreateSignedTransaction($"MEMPOOL-{Guid.NewGuid():N}", alice, bob.Address, mempoolAmount);
-                        mempool.AddTransaction(pending);
+                        Transaction pending = CreateSignedTransaction(
+                            $"MEMPOOL-{Guid.NewGuid():N}",
+                            alice,
+                            bob.Address,
+                            mempoolAmount);
+
+                        if (mempool.AddTransaction(pending))
+                        {
+                            await p2p.BroadcastTransactionAsync(pending);
+                        }
                     }
-                    else Console.WriteLine("Некоректна сума.");
+                    else
+                    {
+                        Console.WriteLine("Некоректна сума.");
+                    }
                     break;
 
                 case "6":
@@ -1290,6 +2008,7 @@ class Program
 
                 case "7":
                     mempool.MinePendingTransactions(petro.Address);
+                    await p2p.BroadcastBlockchainAsync(blockchain);
                     break;
 
                 case "8":
@@ -1298,7 +2017,9 @@ class Program
 
                 case "9":
                     Console.Write("Введіть TransactionId: ");
+
                     string? txId = Console.ReadLine();
+
                     if (!string.IsNullOrWhiteSpace(txId))
                         blockchain.VerifyTransactionInChain(txId.Trim());
                     else
@@ -1314,7 +2035,11 @@ class Program
                     using (Wallet concertOrganizer = new Wallet())
                     using (Wallet concertMiner = new Wallet())
                     {
-                        RunConcertTicketDemo(blockchain, concertBuyer, concertOrganizer, concertMiner);
+                        RunConcertTicketDemo(
+                            blockchain,
+                            concertBuyer,
+                            concertOrganizer,
+                            concertMiner);
                     }
                     break;
 
@@ -1322,35 +2047,83 @@ class Program
                     await p2p.CheckPeersAsync();
                     break;
 
+                case "15":
+                    await p2p.DiscoverPeersAsync();
+                    break;
+
                 case "13":
-                    Console.Write("Введіть адресу вузла у форматі host:port: ");
+                    Console.Write(
+                        "Введіть адресу вузла у форматі host:port: ");
+
                     string? peerAddress = Console.ReadLine();
+
                     if (!string.IsNullOrWhiteSpace(peerAddress))
                     {
                         string[] parts = peerAddress.Trim().Split(':');
-                        if (parts.Length == 2 && int.TryParse(parts[1], out int peerPort) && peerPort >= 1 && peerPort <= 65535)
+
+                        if (parts.Length == 2 &&
+                            int.TryParse(parts[1], out int peerPort) &&
+                            peerPort >= 1 && peerPort <= 65535)
                         {
-                            try { p2p.AddPeer(parts[0], peerPort); }
-                            catch (Exception ex) { Console.WriteLine($"Не вдалося додати вузол: {ex.Message}"); }
+                            try
+                            {
+                                p2p.AddPeer(parts[0], peerPort);
+                                p2p.SavePeers(peersFile);
+                            }
+                            catch (Exception ex)
+                            {
+                                Console.WriteLine(
+                                    $"Не вдалося додати вузол: {ex.Message}");
+                            }
                         }
-                        else Console.WriteLine("Невірний формат. Приклад: 127.0.0.1:5001");
+                        else
+                        {
+                            Console.WriteLine(
+                                "Невірний формат. Приклад: 127.0.0.1:5001");
+                        }
                     }
                     break;
 
                 case "14":
-                    Console.Write("Введіть порт для прослуховування (наприклад, 5000): ");
-                    if (int.TryParse(Console.ReadLine(), out int listenPort) && listenPort >= 1 && listenPort <= 65535)
+                    Console.Write(
+                        "Введіть порт для прослуховування (наприклад, 5000): ");
+
+                    if (int.TryParse(Console.ReadLine(), out int listenPort) &&
+                        listenPort >= 1 && listenPort <= 65535)
                     {
-                        try { p2p.StartListening(listenPort); }
-                        catch (Exception ex) { Console.WriteLine($"Не вдалося запустити listener: {ex.Message}"); }
+                        try
+                        {
+                            p2p.StartListening(listenPort, blockchain, mempool);
+                        }
+                        catch (Exception ex)
+                        {
+                            Console.WriteLine(
+                                $"Не вдалося запустити listener: {ex.Message}");
+                        }
                     }
-                    else Console.WriteLine("Некоректний порт.");
+                    else
+                    {
+                        Console.WriteLine("Некоректний порт.");
+                    }
+                    break;
+                case "16":
+                    await p2p.SyncBlockchainAsync(blockchain);
+                    blockchain.SaveToFile(blockchainFile);
+                    Console.WriteLine("Синхронізацію блокчейна завершено.");
                     break;
 
+                case "17":
+                    await p2p.SyncMempoolAsync(mempool);
+                    break;
                 default:
                     Console.WriteLine("Невідома команда. Спробуйте ще раз.");
                     break;
             }
+
+            // Зберігаємо Blockchain після кожної команди меню
+            mempool.SaveToFile(mempoolFile);
         }
     }
+
 }
+                                                                                                                                            
